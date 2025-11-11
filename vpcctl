@@ -1,0 +1,276 @@
+#!/bin/bash
+# vpcctl: A simple CLI for creating a Virtual Private Cloud on Linux
+
+# --- Configuration ---
+HOST_NIC="ens160" 
+
+log() {
+    echo -e "\n[INFO] $1"
+}
+
+# ----------------- Core Functions -----------------
+
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        echo "This script must be run as root (use sudo)."
+        exit 1
+    fi
+}
+
+# Function to create a VPC (Bridge)
+create_vpc() {
+    VPC_NAME=$1
+    VPC_CIDR=$2
+    if [[ -z "$VPC_NAME" || -z "$VPC_CIDR" ]]; then
+        echo "Usage: vpcctl create-vpc <VPC_NAME> <CIDR_BLOCK>"
+        return 1
+    fi
+
+    VPC_BRIDGE="vpc-$VPC_NAME-br"
+    # Router IP: The first usable IP in the CIDR block (e.g., 10.0.0.1)
+    VPC_ROUTER_IP=$(echo $VPC_CIDR | awk -F '.' '{print $1"."$2"."$3".1"}')
+
+    log "Creating VPC bridge: $VPC_BRIDGE"
+    ip link add $VPC_BRIDGE type bridge || { log "Error creating bridge."; return 1; }
+    ip link set $VPC_BRIDGE up
+
+    log "Assigning Router IP $VPC_ROUTER_IP to $VPC_BRIDGE"
+    # We use the full CIDR mask (e.g., /16) for the bridge
+    ip addr add $VPC_ROUTER_IP/${VPC_CIDR##*/} dev $VPC_BRIDGE
+
+    log "Enabling IP forwarding on the host"
+    sysctl -w net.ipv4.ip_forward=1 > /dev/null
+
+    # Store the full VPC CIDR for subnets to retrieve the mask
+    echo "$VPC_CIDR" > /var/run/$VPC_NAME-cidr.txt 2>/dev/null
+    echo "$VPC_ROUTER_IP" > /var/run/$VPC_NAME-router.ip 2>/dev/null
+    log "VPC '$VPC_NAME' created successfully. Router IP: $VPC_ROUTER_IP"
+}
+
+# Function to add a subnet (Network Namespace) - **FINAL CORRECTION**
+add_subnet() {
+    VPC_NAME=$1
+    SUBNET_NAME=$2
+    SUBNET_CIDR=$3
+    TYPE=$4 # public or private
+
+    if [[ -z "$VPC_NAME" || -z "$SUBNET_NAME" || -z "$SUBNET_CIDR" || -z "$TYPE" ]]; then
+        echo "Usage: vpcctl add-subnet <VPC_NAME> <SUBNET_NAME> <SUBNET_CIDR> <TYPE (public|private)>"
+        return 1
+    fi
+
+    VPC_BRIDGE="vpc-$VPC_NAME-br"
+    NS_NAME="subnet-$VPC_NAME-$SUBNET_NAME-ns"
+    VPC_ROUTER_IP=$(cat /var/run/$VPC_NAME-router.ip)
+    
+    # NEW: Get the wider mask (e.g., /16) from the stored VPC CIDR
+    VPC_CIDR_FULL=$(cat /var/run/$VPC_NAME-cidr.txt)
+    VPC_MASK=${VPC_CIDR_FULL##*/}
+
+    # FIX 1 (New): Use shorter interface names (max 15 chars) AND make Veth robust
+    VPC_SHORT=${VPC_NAME:0:3}
+    SUBNET_SHORT=${SUBNET_NAME:0:3}
+    BR_VETH="br-${VPC_SHORT}-${SUBNET_SHORT}" # e.g., br-dev-pub
+    NS_VETH="ns-${SUBNET_SHORT}-eth0"         # e.g., ns-pub-eth0
+    
+    # FIX 2 (Robustness): Clean up existing Veth pairs before creation
+    ip link del $BR_VETH 2>/dev/null
+    ip link del $NS_VETH 2>/dev/null
+
+    # Subnet IP: The 10th usable IP in the subnet (e.g., 10.0.1.10)
+    SUBNET_IP=$(echo $SUBNET_CIDR | awk -F '.' '{print $1"."$2"."$3".10"}')
+
+    log "Creating Subnet Namespace: $NS_NAME"
+    ip netns add $NS_NAME
+    ip netns exec $NS_NAME ip link set lo up
+
+    log "Creating veth pair: $BR_VETH <-> $NS_VETH"
+    # No need for || true, as we cleaned them up above
+    ip link add $BR_VETH type veth peer name $NS_VETH
+
+    log "Connecting $BR_VETH to bridge $VPC_BRIDGE"
+    ip link set $BR_VETH master $VPC_BRIDGE
+    ip link set $BR_VETH up
+
+    log "Moving $NS_VETH to $NS_NAME and configuring IP"
+    
+    # Move interface to namespace
+    ip link set $NS_VETH netns $NS_NAME
+    
+    # We must use the original name ($NS_VETH) to rename it to the new name (eth0)
+    ip netns exec $NS_NAME ip link set dev $NS_VETH name eth0
+    
+    ip netns exec $NS_NAME ip addr add $SUBNET_IP/$VPC_MASK dev eth0
+    ip netns exec $NS_NAME ip link set eth0 up
+
+    log "Adding default route via VPC router $VPC_ROUTER_IP"
+    # Use 'eth0' for the default route
+    ip netns exec $NS_NAME ip route add default via $VPC_ROUTER_IP dev eth0
+
+# --- Start of Firewall/Security Group Implementation ---
+    log "Setting default security group (DROP everything except loopback)"
+    
+    # Set default policy to DROP for incoming traffic
+    ip netns exec $NS_NAME iptables -P INPUT DROP
+    
+    # Allow traffic within the namespace (loopback)
+    ip netns exec $NS_NAME iptables -A INPUT -i lo -j ACCEPT
+    
+    # Allow established/related traffic (for responses to outbound pings/requests)
+    ip netns exec $NS_NAME iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+    
+    # Get VPC CIDR
+    VPC_CIDR=$(cat /var/run/$VPC_NAME-cidr.txt)
+
+    # Add an explicit ACCEPT rule for the entire VPC CIDR
+    ip netns exec $NS_NAME iptables -A INPUT -s $VPC_CIDR -j ACCEPT
+    
+    # --- End of Basic Firewall Implementation ---
+    
+    if [[ "$TYPE" == "public" ]]; then
+        configure_nat $SUBNET_CIDR $VPC_NAME
+        log "Public subnet configured with NAT gateway access."
+    else
+        log "Private subnet configured (internal only)."
+    fi
+}
+
+# Function to configure NAT (Internet Gateway behavior)
+configure_nat() {
+    SUBNET_CIDR=$1
+    VPC_NAME=$2
+    
+    VPC_BRIDGE="vpc-$VPC_NAME-br" # Define VPC_BRIDGE here for use below
+
+    log "Configuring NAT for $SUBNET_CIDR via $HOST_NIC"
+    # Masquerade traffic from the public subnet when leaving the host's external interface
+    # Using the specific SUBNET_CIDR in POSTROUTING for accuracy
+    iptables -t nat -A POSTROUTING -s $SUBNET_CIDR -o $HOST_NIC -m comment --comment "VPC-$VPC_NAME-NAT" -j MASQUERADE
+    
+    # Allow forwarding from the internal network to the external network
+    iptables -A FORWARD -i $VPC_BRIDGE -o $HOST_NIC -m state --state RELATED,ESTABLISHED -j ACCEPT
+    iptables -A FORWARD -i $HOST_NIC -o $VPC_BRIDGE -m state --state RELATED,ESTABLISHED -j ACCEPT
+}
+
+# Function to delete a VPC and all its components (Teardown)
+delete_vpc() {
+    VPC_NAME=$1
+    if [[ -z "$VPC_NAME" ]]; then
+        echo "Usage: vpcctl delete-vpc <VPC_NAME>"
+        return 1
+    fi
+    
+    VPC_BRIDGE="vpc-$VPC_NAME-br"
+    # Get the CIDR block to accurately delete the NAT rule
+    VPC_CIDR=$(cat /var/run/$VPC_NAME-cidr.txt 2>/dev/null) 
+
+    log "Removing firewall (NAT) rules for $VPC_NAME"
+    
+    # We must try to delete the rule added in configure_nat
+    NAT_SUBNET_CIDR=$(./vpcctl get-public-subnet-cidr $VPC_NAME) # Hypothetical function
+    
+    # Since we can't reliably get the exact subnet CIDR, let's try to remove all Masquerade rules tied to the VPC comment
+    iptables -t nat -S | grep "VPC-$VPC_NAME-NAT" | sed 's/-A/-D/' | while read -r rule; do
+        iptables -t nat -D $rule 2>/dev/null
+    done
+    
+    # Remove FORWARD rules
+    iptables -D FORWARD -i $VPC_BRIDGE -o $HOST_NIC -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+    iptables -D FORWARD -i $HOST_NIC -o $VPC_BRIDGE -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
+
+    log "Removing network namespaces for $VPC_NAME"
+    # Find and delete namespaces belonging to this VPC
+    ip netns list | grep "subnet-$VPC_NAME" | awk '{print $1}' | while read -r ns ; do
+        ip netns del $ns
+        log "Deleted namespace: $ns"
+    done
+
+    log "Bringing down and deleting VPC bridge $VPC_BRIDGE"
+    ip link set $VPC_BRIDGE down 2>/dev/null
+    ip link del $VPC_BRIDGE 2>/dev/null
+    
+    # Clean up static routes that might persist
+    ip route del $VPC_CIDR dev $VPC_BRIDGE 2>/dev/null
+
+    rm -f /var/run/$VPC_NAME-router.ip 2>/dev/null
+    rm -f /var/run/$VPC_NAME-cidr.txt 2>/dev/null
+
+    log "VPC '$VPC_NAME' and all associated resources cleaned up."
+}
+
+# Function to peer two VPCs
+peer_vpcs() {
+    VPC1=$1
+    VPC2=$2
+    
+    if [[ -z "$VPC1" || -z "$VPC2" ]]; then
+        echo "Usage: vpcctl peer-vpcs <VPC1_NAME> <VPC2_NAME>"
+        return 1
+    fi
+
+    VPC1_BRIDGE="vpc-$VPC1-br"
+    VPC2_BRIDGE="vpc-$VPC2-br"
+    
+    VPC1_SHORT=${VPC1:0:3}
+    VPC2_SHORT=${VPC2:0:3}
+
+    PEER_VETH1="vp-${VPC1_SHORT}-${VPC2_SHORT}" # e.g., vp-dev-tes
+    PEER_VETH2="vp-${VPC2_SHORT}-${VPC1_SHORT}" # e.g., vp-tes-dev
+
+    # Clean up existing Veth interfaces before creation
+    ip link del $PEER_VETH1 2>/dev/null
+    ip link del $PEER_VETH2 2>/dev/null
+
+    # Get CIDRs for routing
+    VPC1_CIDR=$(cat /var/run/$VPC1-cidr.txt)
+    VPC2_CIDR=$(cat /var/run/$VPC2-cidr.txt)
+    
+    log "Creating peering connection ($PEER_VETH1 <-> $PEER_VETH2)"
+    ip link add $PEER_VETH1 type veth peer name $PEER_VETH2 || { log "Error creating veth pair."; return 1; }
+    ip link set $PEER_VETH1 up
+    ip link set $PEER_VETH2 up
+
+    log "Attaching $PEER_VETH1 to $VPC1_BRIDGE"
+    ip link set $PEER_VETH1 master $VPC1_BRIDGE
+
+    log "Attaching $PEER_VETH2 to $VPC2_BRIDGE"
+    ip link set $PEER_VETH2 master $VPC2_BRIDGE
+
+    log "Adding static routes for cross-VPC traffic"
+    
+    # Route traffic destined for VPC2's network (10.1.0.0/16) via VPC2's bridge
+    ip route add $VPC2_CIDR dev $VPC2_BRIDGE
+
+    # Route traffic destined for VPC1's network (10.0.0.0/16) via VPC1's bridge
+    ip route add $VPC1_CIDR dev $VPC1_BRIDGE
+
+    log "VPC Peering between $VPC1 and $VPC2 established."
+}
+
+# --- Main CLI Logic ---
+case "$1" in
+    create-vpc)
+        check_root
+        create_vpc "$2" "$3"
+        ;;
+    add-subnet)
+        check_root
+        add_subnet "$2" "$3" "$4" "$5"
+        ;;
+    delete-vpc)
+        check_root
+        delete_vpc "$2"
+        ;;
+    peer-vpcs)
+        check_root
+        peer_vpcs "$2" "$3"
+        ;;
+    *)
+        echo "VPC Control Tool (vpcctl)"
+        echo "Usage:"
+        echo "  vpcctl create-vpc <VPC_NAME> <CIDR_BLOCK>"
+        echo "  vpcctl add-subnet <VPC_NAME> <SUBNET_NAME> <SUBNET_CIDR> <TYPE (public|private)>"
+        echo "  vpcctl delete-vpc <VPC_NAME>"
+        echo "  vpcctl peer-vpcs <VPC1_NAME> <VPC2_NAME>"
+        ;;
+esac
